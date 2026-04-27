@@ -1,0 +1,97 @@
+import numpy as np
+from astropy.io import fits
+
+
+# --- rutas ---
+cube_path = "/mnt/NAS_A/jmendez/PHANGS_latest/Archive/MUSE/DR2.2/copt/datacubes/NGC1385-0.77asec-013.fits"
+mask_path = "/mnt/NAS_A/jmendez/PHANGS_latest/Archive/Products/Nebulae_catalogs/Nebulae_catalogue_Groves2023/spatial_masks_public/NGC1385_nebulae_mask_V2.fits"
+
+output = "NGC1385_rss.fits"
+
+
+# --- cargar datos ---
+print("Cargando datos...")
+cube_hdul = fits.open(cube_path)
+cube = cube_hdul[1].data   # (λ, y, x)
+header = cube_hdul[1].header
+
+mask = fits.getdata(mask_path)  # (y, x)
+
+
+# --- eje de longitud de onda ---
+crval = header['CRVAL3']
+cdelt = header['CD3_3']
+crpix = header['CRPIX3']
+
+nlam = cube.shape[0]
+wavelength = crval + (np.arange(nlam) - (crpix - 1)) * cdelt
+
+
+# --- preparar máscara ---
+print("Preparando máscara...")
+
+ny, nx = mask.shape
+
+mask_flat = mask.flatten()
+valid = mask_flat > 0
+
+region_ids = np.unique(mask_flat[valid])
+n_regions = len(region_ids)
+
+# mapa de labels → índices consecutivos
+label_map = {rid: i for i, rid in enumerate(region_ids)}
+
+region_index = np.full(mask_flat.shape, -1)
+for rid, i in label_map.items():
+    region_index[mask_flat == rid] = i
+
+region_index = region_index[valid]
+
+
+# --- integración rápida ---
+print("Integrando espectros...")
+
+spectra = np.zeros((n_regions, nlam))
+
+for lam in range(nlam):
+    if lam % 500 == 0:
+        print(f"λ {lam}/{nlam}")
+
+    slice_flat = cube[lam].flatten()[valid]
+
+    spectra[:, lam] = np.bincount(
+        region_index,
+        weights=slice_flat,
+        minlength=n_regions
+    )
+
+
+# --- centroides ---
+print("Calculando centroides...")
+
+centroids = []
+for rid in region_ids:
+    y, x = np.where(mask == rid)
+    centroids.append((rid, x.mean(), y.mean()))
+
+
+# --- guardar FITS ---
+print("Guardando RSS...")
+
+hdu_flux = fits.PrimaryHDU(spectra)
+
+col_id = fits.Column(name='REGION', array=[c[0] for c in centroids], format='K')
+col_x = fits.Column(name='X', array=[c[1] for c in centroids], format='D')
+col_y = fits.Column(name='Y', array=[c[2] for c in centroids], format='D')
+
+table_hdu = fits.BinTableHDU.from_columns([col_id, col_x, col_y])
+
+col_wave = fits.Column(name='WAVE', array=wavelength, format='D')
+wave_hdu = fits.BinTableHDU.from_columns([col_wave])
+
+hdul = fits.HDUList([hdu_flux, table_hdu, wave_hdu])
+hdul.writeto(output, overwrite=True)
+
+
+print(f"RSS guardado en: {output}")
+print(f"Número de regiones: {n_regions}")
